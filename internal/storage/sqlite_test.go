@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/adexaja/shoebox/migrations"
 )
 
 // newTestSQLite opens an in-memory SQLite database for testing. Using
@@ -585,8 +587,12 @@ func TestSQLite_MigrationUpgradeFromV1(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read user_version: %v", err)
 	}
-	if version != 4 {
-		t.Fatalf("user_version after upgrade = %d, want 4", version)
+	latest, err := migrations.Latest("sqlite")
+	if err != nil {
+		t.Fatalf("latest sqlite migration: %v", err)
+	}
+	if version != latest {
+		t.Fatalf("user_version after upgrade = %d, want %d", version, latest)
 	}
 }
 

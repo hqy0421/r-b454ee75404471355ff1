@@ -326,16 +326,24 @@ func (q *Queue) PeriodicJobs(ctx context.Context) ([]PeriodicJob, error) {
 }
 
 // Pause stops the dispatcher from dequeuing messages on the named queue.
-// In-flight handlers continue to run; new messages accumulate in storage
-// until Resume is called. Pause is idempotent.
-func (q *Queue) Pause(queue string) {
-	q.b.Pause(queue)
+// In-flight handlers continue to run and their messages can still be acked;
+// new messages accumulate in storage until Resume is called. Pause is
+// idempotent and never rewrites queued messages, so their positions and
+// scheduled times are preserved.
+//
+// With a durable backend (SQLite, Postgres) the pause decision is persisted:
+// it survives restarts and is enforced by every consumer of the same
+// storage, including the shoeboxd HTTP pull API. The returned error reports
+// a persistence failure — the in-process pause still takes effect, but it
+// would not survive a restart.
+func (q *Queue) Pause(queue string) error {
+	return q.b.Pause(queue)
 }
 
 // Resume allows the dispatcher to start dequeuing messages again on the named
-// queue. Resume is idempotent.
-func (q *Queue) Resume(queue string) {
-	q.b.Resume(queue)
+// queue. Delivery restarts only on this explicit call. Resume is idempotent.
+func (q *Queue) Resume(queue string) error {
+	return q.b.Resume(queue)
 }
 
 // Drain processes all remaining messages on the named queue to quiescence

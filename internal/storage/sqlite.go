@@ -108,7 +108,8 @@ func setSQLiteUserVersion(ctx context.Context, db *sql.DB, version int) error {
 
 // detectSQLiteBaseline determines the version of a pre-runner database from
 // its live schema: no shoebox tables → 0 (fresh), a shoebox_messages table
-// without a priority column → 1, with one → latest. Mirrors
+// without a priority column → 1, with priority but without the 0006 queue
+// state table → 4 (the pre-runner schema), with both → latest. Mirrors
 // appliedPostgresVersion for the Postgres backend.
 func detectSQLiteBaseline(ctx context.Context, db *sql.DB, latest int) (int, error) {
 	var tables int
@@ -124,22 +125,43 @@ func detectSQLiteBaseline(ctx context.Context, db *sql.DB, latest int) (int, err
 	if err != nil {
 		return 0, err
 	}
+	hasPriority := false
 	for rows.Next() {
 		var cid int
 		var name, ctype string
 		var notNull, pk int
 		var dfltValue any // column default; NULL when absent
 		if err := rows.Scan(&cid, &name, &ctype, &notNull, &dfltValue, &pk); err != nil {
+			_ = rows.Close()
 			return 0, err
 		}
 		if name == "priority" {
-			return latest, nil
+			hasPriority = true
 		}
 	}
 	if err := rows.Err(); err != nil {
+		_ = rows.Close()
 		return 0, err
 	}
-	return 1, nil
+	_ = rows.Close()
+	if !hasPriority {
+		return 1, nil
+	}
+
+	// Pre-runner databases carry every artifact through 0004. Anything newer
+	// (0006's queue state table) is only present when the migration runner
+	// already applied it — but then user_version would be non-zero and this
+	// function would not have been called. Treat a missing shoebox_queues
+	// table as the pre-runner baseline so 0006 is applied on open.
+	var queuesTable int
+	if err := db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'shoebox_queues'`).Scan(&queuesTable); err != nil {
+		return 0, err
+	}
+	if queuesTable == 0 {
+		return 4, nil
+	}
+	return latest, nil
 }
 
 // NewSQLite opens (or creates) a SQLite database at path, applies pending
@@ -286,13 +308,23 @@ func enqueueSQLite(ctx context.Context, execer sqliteExecer, queue string, msg M
 
 // Dequeue atomically transitions up to `limit` due messages from 'pending' to
 // 'processing' and returns them. Messages whose ScheduledAt is in the future
-// are skipped. If no messages are due it returns ErrEmpty.
+// are skipped. If no messages are due it returns ErrEmpty. If the queue is
+// paused it returns ErrPaused and no message changes state — claims made
+// before the pause remain ackable via Ack.
 func (s *SQLite) Dequeue(ctx context.Context, queue string, limit int) ([]Message, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, fmt.Errorf("shoebox/sqlite: dequeue begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }() // safe to call after Commit
+
+	paused, err := queuePausedSQLite(ctx, tx, queue)
+	if err != nil {
+		return nil, fmt.Errorf("shoebox/sqlite: dequeue pause check: %w", err)
+	}
+	if paused {
+		return nil, ErrPaused
+	}
 
 	now := time.Now().Format(time.RFC3339Nano)
 
@@ -574,6 +606,64 @@ func (s *SQLite) Reclaim(ctx context.Context, queue string) error {
 	return nil
 }
 
+// --- QueueStateStore: durable pause/resume ---
+
+// SetQueuePaused records the queue's pause state. It is idempotent and only
+// upserts the queue-state row — queued messages (their order and scheduled
+// times) are never touched.
+func (s *SQLite) SetQueuePaused(ctx context.Context, queue string, paused bool) error {
+	if _, err := s.db.ExecContext(ctx,
+		`INSERT INTO shoebox_queues (queue, paused, updated_at)
+		 VALUES (?, ?, ?)
+		 ON CONFLICT(queue) DO UPDATE SET paused = excluded.paused, updated_at = excluded.updated_at`,
+		queue, paused, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+		return fmt.Errorf("shoebox/sqlite: set queue paused: %w", err)
+	}
+	return nil
+}
+
+// QueuePaused reports whether the queue is paused. Queues with no state row
+// are not paused.
+func (s *SQLite) QueuePaused(ctx context.Context, queue string) (bool, error) {
+	return queuePausedSQLite(ctx, s.db, queue)
+}
+
+// PausedQueues lists every queue whose recorded state is paused. The broker
+// calls this on startup to restore pause decisions across restarts.
+func (s *SQLite) PausedQueues(ctx context.Context) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT queue FROM shoebox_queues WHERE paused != 0 ORDER BY queue`)
+	if err != nil {
+		return nil, fmt.Errorf("shoebox/sqlite: paused queues: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var out []string
+	for rows.Next() {
+		var q string
+		if err := rows.Scan(&q); err != nil {
+			return nil, fmt.Errorf("shoebox/sqlite: paused queues scan: %w", err)
+		}
+		out = append(out, q)
+	}
+	return out, rows.Err()
+}
+
+// queuePausedSQLite reads the pause flag through any queryer (pool or tx).
+func queuePausedSQLite(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, queue string) (bool, error) {
+	var paused bool
+	err := q.QueryRowContext(ctx,
+		`SELECT paused FROM shoebox_queues WHERE queue = ?`, queue).Scan(&paused)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+	return paused, nil
+}
+
 // Stats returns a snapshot of queue statistics.
 func (s *SQLite) Stats(ctx context.Context, queue string) (QueueStats, error) {
 	// Read counters from the stats table.
@@ -594,6 +684,12 @@ func (s *SQLite) Stats(ctx context.Context, queue string) (QueueStats, error) {
 	s2.Errors = nonNegativeUint64(errs.Int64)
 	s2.Retries = nonNegativeUint64(retries.Int64)
 	s2.Dead = nonNegativeUint64(dead.Int64)
+
+	paused, err := s.QueuePaused(ctx, queue)
+	if err != nil {
+		return QueueStats{}, fmt.Errorf("shoebox/sqlite: stats pause state: %w", err)
+	}
+	s2.Paused = paused
 
 	// Depth: count of pending messages.
 	var depth int

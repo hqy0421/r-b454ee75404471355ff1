@@ -6,7 +6,9 @@
 //
 //	POST   /queues/{name}/messages         enqueue a message
 //	GET    /queues/{name}/messages/next    consume one message (pull-based)
-//	GET    /queues/{name}/stats            queue depth + counters
+//	GET    /queues/{name}/stats            queue depth + counters + pause state
+//	POST   /queues/{name}/pause            pause delivery (idempotent, persisted)
+//	POST   /queues/{name}/resume           resume delivery (idempotent, persisted)
 //	GET    /queues/{name}/dlq              list dead-letter messages
 //	POST   /queues/{name}/dlq/{id}/replay  replay a dead message
 //	DELETE /queues/{name}/messages/{id}    acknowledge/delete a message
@@ -48,6 +50,8 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /queues/{name}/messages", h.enqueue)
 	mux.HandleFunc("GET /queues/{name}/messages/next", h.consume)
 	mux.HandleFunc("GET /queues/{name}/stats", h.stats)
+	mux.HandleFunc("POST /queues/{name}/pause", h.pause)
+	mux.HandleFunc("POST /queues/{name}/resume", h.resume)
 	mux.HandleFunc("GET /queues/{name}/dlq", h.listDLQ)
 	mux.HandleFunc("POST /queues/{name}/dlq/{id}/replay", h.replayDLQ)
 	mux.HandleFunc("DELETE /queues/{name}/messages/{id}", h.ack)
@@ -130,6 +134,10 @@ func (h *Handler) enqueue(w http.ResponseWriter, r *http.Request) {
 // It pulls one message from the queue (status pending → processing). The
 // caller is responsible for DELETE-ing the message to ack it; if they don't,
 // the message is reclaimed to pending on the next open (crash recovery).
+//
+// A paused queue answers 409 Conflict so callers can distinguish "paused for
+// maintenance" from an empty queue (404). Messages claimed before the pause
+// remain ackable via DELETE.
 func (h *Handler) consume(w http.ResponseWriter, r *http.Request) {
 	queue := r.PathValue("name")
 
@@ -138,6 +146,10 @@ func (h *Handler) consume(w http.ResponseWriter, r *http.Request) {
 
 	msgs, err := h.store.Dequeue(ctx, queue, 1)
 	if err != nil {
+		if errors.Is(err, storage.ErrPaused) {
+			writeError(w, http.StatusConflict, "queue paused")
+			return
+		}
 		if errors.Is(err, storage.ErrEmpty) {
 			writeError(w, http.StatusNotFound, "no messages available")
 			return
@@ -149,6 +161,51 @@ func (h *Handler) consume(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, msgs[0])
+}
+
+// pause handles POST /queues/{name}/pause. See setPaused.
+func (h *Handler) pause(w http.ResponseWriter, r *http.Request) {
+	h.setPaused(w, r, true)
+}
+
+// resume handles POST /queues/{name}/resume. See setPaused.
+func (h *Handler) resume(w http.ResponseWriter, r *http.Request) {
+	h.setPaused(w, r, false)
+}
+
+// setPaused records the queue's pause state in storage. The decision is
+// persisted by durable backends, so it survives restarts and applies to
+// every consumer of the same storage (embedded dispatchers included). The
+// operation is idempotent: pausing a paused queue (or resuming a running
+// one) succeeds again and changes nothing about the queued messages.
+func (h *Handler) setPaused(w http.ResponseWriter, r *http.Request, paused bool) {
+	queue := r.PathValue("name")
+	if !naming.ValidQueueName(queue) {
+		writeError(w, http.StatusBadRequest, "invalid queue name")
+		return
+	}
+
+	states, ok := h.store.(storage.QueueStateStore)
+	if !ok {
+		writeError(w, http.StatusNotImplemented, "storage backend does not support queue pause")
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+
+	if err := states.SetQueuePaused(ctx, queue, paused); err != nil {
+		h.logger.ErrorContext(ctx, "api: set queue pause failed",
+			slog.String("queue", queue), slog.Bool("paused", paused), slog.Any("err", err))
+		writeError(w, http.StatusInternalServerError, "pause state update failed")
+		return
+	}
+
+	status := "resumed"
+	if paused {
+		status = "paused"
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": status})
 }
 
 // stats handles GET /queues/{name}/stats.

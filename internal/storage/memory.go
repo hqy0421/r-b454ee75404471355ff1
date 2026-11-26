@@ -21,6 +21,7 @@ type Memory struct {
 	inflight  map[string]map[string]struct{}
 	dirty     map[string]bool
 	schedules map[string]Schedule
+	paused    map[string]bool
 }
 
 // NewMemory returns an empty in-memory storage backend.
@@ -31,6 +32,7 @@ func NewMemory() *Memory {
 		inflight:  make(map[string]map[string]struct{}),
 		dirty:     make(map[string]bool),
 		schedules: make(map[string]Schedule),
+		paused:    make(map[string]bool),
 	}
 }
 
@@ -86,7 +88,9 @@ func (m *Memory) EnqueueBatch(_ context.Context, queue string, messages []Messag
 
 // Dequeue returns up to `limit` messages whose ScheduledAt is in the past,
 // in FIFO order. The messages are removed from the pending set; the broker
-// is expected to Ack, Retry, or DeadLetter them.
+// is expected to Ack, Retry, or DeadLetter them. A paused queue returns
+// ErrPaused and hands out nothing; messages claimed before the pause stay
+// ackable.
 //
 // Implementation note: we hold the lock for the whole scan + pop. That is
 // fine for the target scale; if you push this past thousands of messages
@@ -94,6 +98,10 @@ func (m *Memory) EnqueueBatch(_ context.Context, queue string, messages []Messag
 func (m *Memory) Dequeue(_ context.Context, queue string, limit int) ([]Message, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	if m.paused[queue] {
+		return nil, ErrPaused
+	}
 
 	pending := m.queues[queue]
 	if len(pending) == 0 {
@@ -232,7 +240,43 @@ func (m *Memory) Stats(_ context.Context, queue string) (QueueStats, error) {
 	defer m.mu.Unlock()
 	s := *m.statsFor(queue)
 	s.Depth = len(m.queues[queue])
+	s.Paused = m.paused[queue]
 	return s, nil
+}
+
+// --- QueueStateStore: pause/resume (in-memory; volatile like the rest of
+// this backend) ---
+
+// SetQueuePaused records the queue's pause state. Idempotent; queued
+// messages are never touched.
+func (m *Memory) SetQueuePaused(_ context.Context, queue string, paused bool) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if paused {
+		m.paused[queue] = true
+	} else {
+		delete(m.paused, queue)
+	}
+	return nil
+}
+
+// QueuePaused reports whether the queue is paused.
+func (m *Memory) QueuePaused(_ context.Context, queue string) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.paused[queue], nil
+}
+
+// PausedQueues lists every currently paused queue.
+func (m *Memory) PausedQueues(_ context.Context) ([]string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]string, 0, len(m.paused))
+	for q := range m.paused {
+		out = append(out, q)
+	}
+	sort.Strings(out)
+	return out, nil
 }
 
 // List returns up to `limit` messages from a queue without removing them.

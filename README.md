@@ -391,7 +391,15 @@ defer cancel()
 q.Drain(ctx, "orders")
 ```
 
-`Pause` and `Resume` change an atomic flag and do not perform I/O. `Drain`
+`Pause` and `Resume` record the decision in storage (durable with SQLite and
+PostgreSQL), so a maintenance pause survives restarts and is enforced by
+every consumer of the same database — embedded dispatchers and the shoeboxd
+HTTP pull API alike. While paused, enqueues still succeed and messages
+claimed before the pause can still be acked, but no consumer receives new
+deliveries until `Resume` is called. Pause and resume are idempotent and
+never rewrite queued messages, so positions and scheduled times are
+preserved. `QueueStats.Paused` (also exposed via `GET /queues/{name}/stats`
+and the dashboard) distinguishes a paused queue from an empty one. `Drain`
 processes the named queue until it has no dequeuable messages and no in-flight
 workers, then stops that queue's dispatcher. Other queues continue running.
 
@@ -474,8 +482,10 @@ The HTTP API is under `/api/`:
 | Method | Path | Purpose |
 |--------|------|---------|
 | `POST` | `/queues/{name}/messages` | Enqueue a message |
-| `GET` | `/queues/{name}/messages/next` | Pull one message |
-| `GET` | `/queues/{name}/stats` | Read queue depth and counters |
+| `GET` | `/queues/{name}/messages/next` | Pull one message (409 when paused, 404 when empty) |
+| `GET` | `/queues/{name}/stats` | Read queue depth, counters, and pause state |
+| `POST` | `/queues/{name}/pause` | Pause delivery (idempotent, persisted) |
+| `POST` | `/queues/{name}/resume` | Resume delivery (idempotent, persisted) |
 | `GET` | `/queues/{name}/dlq` | List dead-letter messages |
 | `POST` | `/queues/{name}/dlq/{id}/replay` | Replay a dead-letter message |
 | `DELETE` | `/queues/{name}/messages/{id}` | Acknowledge/delete a message |

@@ -150,6 +150,37 @@ func TestDashboard_JSONHandler(t *testing.T) {
 	}
 }
 
+// TestDashboard_ShowsPausedState verifies that operators can tell a paused
+// queue apart from an empty one in both the HTML partial and the JSON
+// export.
+func TestDashboard_ShowsPausedState(t *testing.T) {
+	d, store := newTestDashboard(t, []string{"orders", "emails"})
+	states := store.(storage.QueueStateStore)
+	if err := states.SetQueuePaused(context.Background(), "orders", true); err != nil {
+		t.Fatalf("SetQueuePaused: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/partials/stats", nil)
+	w := httptest.NewRecorder()
+	d.statsPartial(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d", w.Code, http.StatusOK)
+	}
+	body := w.Body.String()
+	if !strings.Contains(body, "paused") {
+		t.Fatalf("expected 'paused' state in stats partial, got: %s", body)
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/api/stats.json", nil)
+	w = httptest.NewRecorder()
+	d.JSONHandler(w, req)
+	body = w.Body.String()
+	if !strings.Contains(body, `"Paused":true`) {
+		t.Fatalf("expected Paused=true in JSON output: %s", body)
+	}
+}
+
 func TestDashboard_Register_Routes(t *testing.T) {
 	d, _ := newTestDashboard(t, []string{"orders"})
 

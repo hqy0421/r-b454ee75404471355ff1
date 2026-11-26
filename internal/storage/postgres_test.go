@@ -64,7 +64,7 @@ func newTestPostgres(t *testing.T) *Postgres {
 	// would trust its recorded version and skip rebuilding the schema.
 	ctx := context.Background()
 	for _, table := range []string{
-		"shoebox_messages", "shoebox_stats", "shoebox_schedules", "shoebox_schema_migrations",
+		"shoebox_messages", "shoebox_stats", "shoebox_schedules", "shoebox_queues", "shoebox_schema_migrations",
 	} {
 		if _, err := s.pool.Exec(ctx, "DROP TABLE IF EXISTS "+table); err != nil {
 			_ = s.Close()
@@ -613,7 +613,7 @@ func upMigration(t *testing.T, dialect string, version int) migrations.Migration
 func dropPostgresTables(t *testing.T, s *Postgres) {
 	t.Helper()
 	for _, table := range []string{
-		"shoebox_messages", "shoebox_stats", "shoebox_schedules", "shoebox_schema_migrations",
+		"shoebox_messages", "shoebox_stats", "shoebox_schedules", "shoebox_queues", "shoebox_schema_migrations",
 	} {
 		if _, err := s.pool.Exec(context.Background(), "DROP TABLE IF EXISTS "+table); err != nil {
 			t.Fatalf("drop %s: %v", table, err)
@@ -897,5 +897,70 @@ func TestPostgres_ConcurrentOpenMigratesOnce(t *testing.T) {
 	}
 	if depth != openers {
 		t.Fatalf("messages enqueued during concurrent open = %d, want %d", depth, openers)
+	}
+}
+
+// TestPostgres_PauseBlocksDequeueButNotAck verifies the durable pause
+// contract on Postgres: paused queues refuse new claims (ErrPaused), still
+// accept enqueues, ack pre-pause claims, and expose the pause via Stats.
+func TestPostgres_PauseBlocksDequeueButNotAck(t *testing.T) {
+	s := newTestPostgres(t)
+	ctx := context.Background()
+
+	mustPgEnqueue(t, s, "jobs", Message{ID: "claimed", Payload: []byte("a")})
+	claimed, err := s.Dequeue(ctx, "jobs", 1)
+	if err != nil {
+		t.Fatalf("Dequeue before pause: %v", err)
+	}
+	if len(claimed) != 1 {
+		t.Fatalf("claimed %d messages, want 1", len(claimed))
+	}
+
+	if err := s.SetQueuePaused(ctx, "jobs", true); err != nil {
+		t.Fatalf("SetQueuePaused: %v", err)
+	}
+	mustPgEnqueue(t, s, "jobs", Message{ID: "queued-while-paused", Payload: []byte("b")})
+
+	if _, err := s.Dequeue(ctx, "jobs", 1); !errors.Is(err, ErrPaused) {
+		t.Fatalf("Dequeue while paused = %v, want ErrPaused", err)
+	}
+	if err := s.Ack(ctx, "jobs", "claimed"); err != nil {
+		t.Fatalf("Ack of pre-pause claim: %v", err)
+	}
+
+	stats, err := s.Stats(ctx, "jobs")
+	if err != nil {
+		t.Fatalf("Stats: %v", err)
+	}
+	if !stats.Paused {
+		t.Fatal("Stats.Paused = false, want true")
+	}
+	if stats.Depth != 1 {
+		t.Fatalf("Stats.Depth = %d, want 1", stats.Depth)
+	}
+
+	pausedList, err := s.PausedQueues(ctx)
+	if err != nil {
+		t.Fatalf("PausedQueues: %v", err)
+	}
+	if len(pausedList) != 1 || pausedList[0] != "jobs" {
+		t.Fatalf("PausedQueues = %v, want [jobs]", pausedList)
+	}
+
+	// Other queues are unaffected.
+	mustPgEnqueue(t, s, "other", Message{ID: "unaffected", Payload: []byte("y")})
+	if _, err := s.Dequeue(ctx, "other", 1); err != nil {
+		t.Fatalf("Dequeue other: %v", err)
+	}
+
+	if err := s.SetQueuePaused(ctx, "jobs", false); err != nil {
+		t.Fatalf("SetQueuePaused(false): %v", err)
+	}
+	msgs, err := s.Dequeue(ctx, "jobs", 1)
+	if err != nil {
+		t.Fatalf("Dequeue after resume: %v", err)
+	}
+	if len(msgs) != 1 || msgs[0].ID != "queued-while-paused" {
+		t.Fatalf("after resume got %v, want [queued-while-paused]", ids(msgs))
 	}
 }

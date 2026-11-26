@@ -6,6 +6,7 @@ package broker
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"sync"
 	"sync/atomic"
@@ -151,6 +152,19 @@ func New(opts Options) *Broker {
 		b.scheduleStore = schedules
 		b.wg.Add(1)
 		go b.scheduleLoop()
+	}
+	// Restore durable pause decisions so a queue paused before a restart (or
+	// paused through the HTTP API against the same storage) stays paused.
+	// The storage-level Dequeue check is the enforcement backstop even if
+	// this load fails, so a failure is logged, not fatal.
+	if states, ok := opts.Storage.(storage.QueueStateStore); ok {
+		if paused, err := states.PausedQueues(context.Background()); err != nil {
+			b.logger.ErrorContext(context.Background(), "shoebox: restore paused queues failed", slog.Any("err", err))
+		} else {
+			for _, queue := range paused {
+				b.pausedFlag(queue).Store(true)
+			}
+		}
 	}
 	return b
 }
@@ -379,20 +393,42 @@ func (b *Broker) dispatch(queue string) {
 		}
 
 		// Per-queue pause: skip dequeuing while paused, but keep the loop
-		// alive so Resume can pick it up immediately.
+		// alive so Resume can pick it up immediately. A graceful shutdown
+		// still exits promptly: a paused queue has nothing to drain — its
+		// messages stay queued (durable backends keep them for the next run)
+		// and in-flight workers are tracked by the global wg regardless.
 		if b.isPaused(queue) {
+			b.hMu.RLock()
+			wake := b.dispatchC[queue]
+			b.hMu.RUnlock()
 			select {
 			case <-b.abortCh:
 				return
+			case <-b.stopCh:
+				return
+			case <-wake:
 			case <-time.After(100 * time.Millisecond):
 			}
+			// The pause may have been lifted through another entry point
+			// sharing the same storage (the HTTP API, another process).
+			// Reconcile the in-memory flag with the durable state.
+			b.reconcilePaused(queue)
 			continue
 		}
 
 		msgs, err := b.store.Dequeue(b.storeCtx(), queue, b.concurrency)
-		if err != nil && !errors.Is(err, storage.ErrEmpty) {
+		if err != nil && !errors.Is(err, storage.ErrEmpty) && !errors.Is(err, storage.ErrPaused) {
 			b.logger.ErrorContext(b.storeCtx(), "shoebox: dequeue error",
 				slog.String("queue", queue), slog.Any("err", err))
+		}
+
+		// A pause set through another entry point (the HTTP API, another
+		// process sharing the database) surfaces here as ErrPaused. Adopt it
+		// into the in-memory flag so the loop takes the paused branch — with
+		// its prompt shutdown exit — from the next iteration on.
+		if errors.Is(err, storage.ErrPaused) {
+			b.pausedFlag(queue).Store(true)
+			continue
 		}
 
 		if len(msgs) == 0 {
@@ -763,16 +799,27 @@ func (b *Broker) Store() storage.Storage {
 // --- Pause / Resume / Drain (ADR 0006 §Pause & drain) ---
 
 // Pause stops the dispatcher from dequeuing messages on the given queue.
-// Messages already in-flight continue to run; new messages accumulate in
-// storage until Resume is called. Pause is idempotent.
-func (b *Broker) Pause(queue string) {
+// Messages already in-flight continue to run and can still be acked; new
+// messages accumulate in storage until Resume is called. Pause is idempotent
+// and never rewrites queued messages, so their positions and scheduled times
+// are preserved.
+//
+// The decision is persisted when the storage backend supports
+// storage.QueueStateStore (SQLite, Postgres, Memory), so it survives
+// restarts and is enforced for every consumer of the same storage — the
+// embedded dispatcher and the HTTP pull API alike. The in-memory flag is
+// set even if persistence fails (fail-safe toward not delivering during
+// maintenance); the error is returned so the operator knows the pause will
+// not survive a restart.
+func (b *Broker) Pause(queue string) error {
 	b.pausedFlag(queue).Store(true)
+	return b.persistPaused(queue, true)
 }
 
 // Resume allows the dispatcher to start dequeuing messages again. If the
 // dispatcher has already exited (e.g. after Drain), Resume re-registers the
 // handler's dispatcher. Resume is idempotent.
-func (b *Broker) Resume(queue string) {
+func (b *Broker) Resume(queue string) error {
 	b.pausedFlag(queue).Store(false)
 	b.qDrainingMu.Lock()
 	if flag, ok := b.qDraining[queue]; ok {
@@ -796,6 +843,40 @@ func (b *Broker) Resume(queue string) {
 		default:
 		}
 	}
+	return b.persistPaused(queue, false)
+}
+
+// persistPaused records the pause decision in storage when the backend
+// supports it. Persistence errors are logged and returned; the in-memory
+// flag has already been applied by the caller.
+func (b *Broker) persistPaused(queue string, paused bool) error {
+	states, ok := b.store.(storage.QueueStateStore)
+	if !ok {
+		return nil
+	}
+	if err := states.SetQueuePaused(b.storeCtx(), queue, paused); err != nil {
+		b.logger.ErrorContext(b.storeCtx(), "shoebox: persist queue pause state failed",
+			slog.String("queue", queue), slog.Bool("paused", paused), slog.Any("err", err))
+		return fmt.Errorf("shoebox: persist pause state for queue %q: %w", queue, err)
+	}
+	return nil
+}
+
+// reconcilePaused refreshes the in-memory pause flag from durable storage so
+// a pause or resume issued through another entry point (the HTTP API, or
+// another process sharing the database) takes effect on this dispatcher.
+// Storage errors keep the current local flag: a transient failure must not
+// flap delivery. No-op for backends without durable queue state.
+func (b *Broker) reconcilePaused(queue string) {
+	states, ok := b.store.(storage.QueueStateStore)
+	if !ok {
+		return
+	}
+	paused, err := states.QueuePaused(b.storeCtx(), queue)
+	if err != nil {
+		return
+	}
+	b.pausedFlag(queue).Store(paused)
 }
 
 // Drain processes all remaining messages on the given queue to quiescence

@@ -109,6 +109,7 @@ type queueStat struct {
 	Errors    uint64
 	Retries   uint64
 	Dead      uint64
+	Paused    bool
 }
 
 // collectStats queries storage for each registered queue's stats.
@@ -134,6 +135,7 @@ func (d *Dashboard) collectStats(ctx context.Context) map[string]any {
 			Errors:    s.Errors,
 			Retries:   s.Retries,
 			Dead:      s.Dead,
+			Paused:    s.Paused,
 		})
 	}
 

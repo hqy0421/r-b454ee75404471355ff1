@@ -12,10 +12,25 @@ and releases follow [Semantic Versioning](https://semver.org/).
 - Fixed PostgreSQL upgrades from the v0.1.6 schema and repaired databases
   whose v0.1.7 migration marker skipped the schedule and durable-dedupe
   objects.
+- Graceful shutdown no longer waits for the context to expire when a queue
+  is paused: a paused queue has nothing to drain, so its dispatcher exits
+  promptly and queued messages are kept for the next run.
 
 ### Added
 
 - Release automation for server binaries and the container image.
+- Durable queue pause/resume. The pause decision is persisted (migration
+  0006, `shoebox_queues` table) and survives restarts; it is enforced at the
+  storage layer so embedded dispatchers and the HTTP pull API observe the
+  same state. While paused, enqueues still succeed and pre-pause claims
+  remain ackable, but no consumer receives deliveries until an explicit
+  resume. Pause/resume are idempotent and never rewrite queued messages.
+- `POST /queues/{name}/pause` and `POST /queues/{name}/resume` endpoints.
+  `GET /queues/{name}/messages/next` now answers `409 Conflict` on a paused
+  queue (distinct from `404` when empty), and queue stats — including the
+  dashboard — expose the pause state via `QueueStats.Paused`.
+- `Queue.Pause`/`Queue.Resume` now return an error when the pause state
+  cannot be persisted (the in-process pause still takes effect).
 
 ## [0.1.6] - 2026-08-18
 

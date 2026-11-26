@@ -424,6 +424,17 @@ func (p *Postgres) Dequeue(ctx context.Context, queue string, limit int) ([]Mess
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	var paused bool
+	if err := tx.QueryRow(ctx,
+		`SELECT paused FROM shoebox_queues WHERE queue = $1`, queue).Scan(&paused); err != nil {
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return nil, fmt.Errorf("shoebox/postgres: dequeue pause check: %w", err)
+		}
+	}
+	if paused {
+		return nil, ErrPaused
+	}
+
 	rows, err := tx.Query(ctx,
 		`SELECT id, payload, attempts, max_retries, created_at, scheduled_at, dedupe_key, metadata, error, dead_at, priority
 		 FROM shoebox_messages
@@ -680,6 +691,58 @@ func (p *Postgres) Reclaim(ctx context.Context, queue string) error {
 	return nil
 }
 
+// --- QueueStateStore: durable pause/resume ---
+
+// SetQueuePaused records the queue's pause state. It is idempotent and only
+// upserts the queue-state row — queued messages (their order and scheduled
+// times) are never touched.
+func (p *Postgres) SetQueuePaused(ctx context.Context, queue string, paused bool) error {
+	_, err := p.pool.Exec(ctx,
+		`INSERT INTO shoebox_queues (queue, paused, updated_at)
+		 VALUES ($1, $2, now())
+		 ON CONFLICT (queue) DO UPDATE SET paused = EXCLUDED.paused, updated_at = EXCLUDED.updated_at`,
+		queue, paused)
+	if err != nil {
+		return fmt.Errorf("shoebox/postgres: set queue paused: %w", err)
+	}
+	return nil
+}
+
+// QueuePaused reports whether the queue is paused. Queues with no state row
+// are not paused.
+func (p *Postgres) QueuePaused(ctx context.Context, queue string) (bool, error) {
+	var paused bool
+	err := p.pool.QueryRow(ctx,
+		`SELECT paused FROM shoebox_queues WHERE queue = $1`, queue).Scan(&paused)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, nil
+		}
+		return false, fmt.Errorf("shoebox/postgres: queue paused: %w", err)
+	}
+	return paused, nil
+}
+
+// PausedQueues lists every queue whose recorded state is paused. The broker
+// calls this on startup to restore pause decisions across restarts.
+func (p *Postgres) PausedQueues(ctx context.Context) ([]string, error) {
+	rows, err := p.pool.Query(ctx,
+		`SELECT queue FROM shoebox_queues WHERE paused ORDER BY queue`)
+	if err != nil {
+		return nil, fmt.Errorf("shoebox/postgres: paused queues: %w", err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var q string
+		if err := rows.Scan(&q); err != nil {
+			return nil, fmt.Errorf("shoebox/postgres: paused queues scan: %w", err)
+		}
+		out = append(out, q)
+	}
+	return out, rows.Err()
+}
+
 // Stats returns a snapshot of queue statistics.
 func (p *Postgres) Stats(ctx context.Context, queue string) (QueueStats, error) {
 	var s QueueStats
@@ -700,6 +763,12 @@ func (p *Postgres) Stats(ctx context.Context, queue string) (QueueStats, error) 
 	s.Errors = nonNegativeUint64(errs)
 	s.Retries = nonNegativeUint64(retries)
 	s.Dead = nonNegativeUint64(dead)
+
+	paused, err := p.QueuePaused(ctx, queue)
+	if err != nil {
+		return QueueStats{}, fmt.Errorf("shoebox/postgres: stats pause state: %w", err)
+	}
+	s.Paused = paused
 
 	var depth int
 	if err := p.pool.QueryRow(ctx,

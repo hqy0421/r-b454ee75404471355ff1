@@ -112,10 +112,37 @@ type QueueStats struct {
 	Errors    uint64
 	Retries   uint64
 	Dead      uint64
+
+	// Paused reports whether the queue is paused for maintenance. A paused
+	// queue can have Depth > 0 (messages accumulate) while delivering
+	// nothing, so operators must read Paused to distinguish "paused" from
+	// "empty".
+	Paused bool
 }
 
 // ErrEmpty is returned by Dequeue when no messages are available.
 var ErrEmpty = errors.New("shoebox/storage: queue empty")
+
+// ErrPaused is returned by Dequeue when the queue is paused. It is distinct
+// from ErrEmpty so callers (and operators, via the API) can tell "paused for
+// maintenance" apart from "nothing to deliver".
+var ErrPaused = errors.New("shoebox/storage: queue paused")
+
+// QueueStateStore persists per-queue pause state. Backends that implement it
+// (SQLite, Postgres, Memory) keep the pause decision across restarts and
+// share it between every consumer of the same storage — the embedded
+// dispatcher and the HTTP pull API alike.
+//
+// SetQueuePaused is idempotent and only writes the queue-state row; it never
+// touches queued messages, so repeated pause/resume cycles leave message
+// positions and scheduled times untouched. QueuePaused reports false for
+// queues with no state row. PausedQueues lists every queue currently paused
+// and is used on startup to restore pause decisions.
+type QueueStateStore interface {
+	SetQueuePaused(ctx context.Context, queue string, paused bool) error
+	QueuePaused(ctx context.Context, queue string) (bool, error)
+	PausedQueues(ctx context.Context) ([]string, error)
+}
 
 // Storage is the interface every backend implements.
 //
@@ -123,7 +150,9 @@ var ErrEmpty = errors.New("shoebox/storage: queue empty")
 // one committed operation. Dequeue returns up to `limit` messages that are due
 // (ScheduledAt <= now), atomically transitioning them to an in-flight state
 // (SQLite/Postgres: status='processing'; Memory: removed from the pending
-// slice). Ack and AckBatch confirm successful processing and remove messages.
+// slice). Dequeue on a paused queue returns ErrPaused, while Ack and AckBatch
+// still confirm messages claimed before the pause; they confirm successful
+// processing and remove messages.
 //
 // Retry atomically records a failed delivery and persists the updated
 // message for a future delivery. DeadLetter atomically moves a failed
